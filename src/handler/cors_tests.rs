@@ -24,6 +24,7 @@ fn mock(method: &str, path: &str) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 

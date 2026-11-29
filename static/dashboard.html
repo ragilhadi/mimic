@@ -809,11 +809,12 @@ tbody td{padding:.55rem 1rem;font-size:.83rem;vertical-align:top}
       var delay = m.delay_ms === null || m.delay_ms === undefined ? '—'
         : (typeof m.delay_ms === 'object' ? m.delay_ms.min+'–'+m.delay_ms.max+' ms' : m.delay_ms+' ms');
       var seq = m.sequence_steps ? m.sequence_steps + ' steps' : '—';
+      var faultChip = m.fault ? ' <span class="badge" title="'+escapeHtml(JSON.stringify(m.fault))+'">fault</span>' : '';
       // A single-file load leaves `source` unset; show a dash, not an empty cell.
       var source = m.source ? '<span class="mono">'+escapeHtml(m.source)+'</span>' : dash();
       html += '<tbody data-mock="'+i+'"><tr>'
         + '<td><span class="'+methodClass(m.method)+'">'+escapeHtml(m.method)+'</span></td>'
-        + '<td class="path-cell">'+escapeHtml(m.path)+(m.disabled ? ' <span class="badge">disabled</span>' : tagBadges(m))+unreachableBadge(m)+'</td>'
+        + '<td class="path-cell">'+escapeHtml(m.path)+(m.disabled ? ' <span class="badge">disabled</span>' : tagBadges(m))+faultChip+unreachableBadge(m)+'</td>'
         + '<td><span class="status '+statusClass(m.status)+'">'+m.status+'</span></td>'
         + '<td>'+matcherBadges(m)+'</td>'
         + '<td>'+escapeHtml(delay)+'</td>'

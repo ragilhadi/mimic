@@ -1,0 +1,13 @@
+{
+  "method": "GET",
+  "path": "/flaky-upstream",
+  "status": 200,
+  "response": { "data": "usually fine" },
+  "fault": {
+    "type": "status",
+    "status": 503,
+    "probability": 0.25,
+    "response": { "error": "unavailable" },
+    "seed": 42
+  }
+}

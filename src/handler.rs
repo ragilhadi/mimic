@@ -7,8 +7,9 @@ use crate::matcher::{
 };
 use crate::template::{render_response_ref, TemplateContext};
 use crate::types::{
-    is_sensitive_header, is_truthy, parse_active_tags, ActiveTags, CollectionConfig, MockConfig,
-    MockIdentity, MockStore, RequestLog, RequestRecord, SequenceCounters, SequenceStep,
+    is_sensitive_header, is_truthy, parse_active_tags, ActiveTags, CollectionConfig, FaultConfig,
+    FaultKind, MockConfig, MockIdentity, MockStore, RequestLog, RequestRecord, SequenceCounters,
+    SequenceStep,
 };
 use axum::{
     body::Body,
@@ -1134,6 +1135,7 @@ pub async fn handle_request(
                     template: mock.template.unwrap_or(false),
                     template_escape: mock.template_escape.unwrap_or(true),
                     delay_ms: None,
+                    fault: mock.fault.clone(),
                 },
             };
             let ResolvedResponse {
@@ -1144,6 +1146,7 @@ pub async fn handle_request(
                 template,
                 template_escape,
                 delay_ms,
+                fault,
             } = resolved;
 
             info!("Mock matched: {} {} -> {}", method_str, path, status_u16);
@@ -1168,11 +1171,17 @@ pub async fn handle_request(
 
             // Count the hit against the specific mock that served it, keyed the
             // same way as its sequence counter so several mocks sharing a path
-            // stay distinguishable.
-            {
+            // stay distinguishable. The pre-increment value is the position of
+            // this request in the mock's deterministic draw stream (#151): a
+            // seeded fault derives its roll from it, so the same mock file,
+            // seed, and request order always produce the same pattern.
+            let hit_index = {
                 let mut hits = state.mock_hits.write().await;
-                *hits.entry(identity).or_insert(0) += 1;
-            }
+                let entry = hits.entry(identity).or_insert(0);
+                let value = *entry;
+                *entry += 1;
+                value
+            };
 
             // Serialize the response once: the same bytes are both sent to the
             // client and recorded, so the drawer can't show something the
@@ -1224,7 +1233,29 @@ pub async fn handle_request(
                     declared_content_type(&header_map),
                     file_body.as_ref(),
                 );
-                (built_body, recorded_body)
+                // The bytes are a refcount away: `built_body` stays owned by
+                // this scope so fault injection (#151) can act on the body
+                // the mock actually built.
+                (built_body.clone(), recorded_body)
+            };
+
+            // Fault injection (#151): decided after matching and response
+            // resolution, before recording, so the log describes what the
+            // client actually gets. A step's own fault wins over the mock's,
+            // the same precedence `delay_ms` follows; the pre-increment hit
+            // count seeds the draw stream.
+            let fault_config = fault.or_else(|| mock.fault.clone());
+            let faulted = match fault_config {
+                Some(config) if config.fires(hit_index) => {
+                    let outcome =
+                        fault_outcome(&config, status, &header_map, &built_body, &recorded_body);
+                    info!(
+                        "Fault injected for {} {}: {}",
+                        method_str, path, outcome.explanation
+                    );
+                    Some(outcome)
+                }
+                _ => None,
             };
 
             // Record the request with the status and response actually served
@@ -1234,19 +1265,33 @@ pub async fn handle_request(
                 context,
                 RequestOutcome {
                     matched_mock: Some(matched_key),
-                    response_status: status.as_u16(),
-                    response_body: Some(recorded_body),
-                    response_headers: recorded_response_headers(&header_map),
+                    response_status: faulted
+                        .as_ref()
+                        .map_or(status.as_u16(), |outcome| outcome.record_status),
+                    response_body: Some(
+                        faulted
+                            .as_ref()
+                            .map_or(recorded_body, |outcome| outcome.recorded_body.clone()),
+                    ),
+                    response_headers: faulted.as_ref().map_or_else(
+                        || recorded_response_headers(&header_map),
+                        |outcome| outcome.recorded_headers.clone(),
+                    ),
                     match_score: Some(match_score),
                     path_params,
-                    match_explanation: Some(match_explanation),
+                    match_explanation: Some(
+                        faulted
+                            .as_ref()
+                            .map_or(match_explanation, |outcome| outcome.explanation.clone()),
+                    ),
                     started_at: Some(request_started),
                 },
             )
             .await;
 
             // Resolve the delay: a sequence step's own delay wins, otherwise the
-            // mock-level delay_ms (fixed or sampled from a range) applies
+            // mock-level delay_ms (fixed or sampled from a range) applies.
+            // Faults compose with it — a stalled-and-slow mock is both.
             let effective_delay = delay_ms.or_else(|| mock.delay_ms.as_ref().map(|d| d.resolve()));
 
             // Apply the delay last, with no locks held
@@ -1256,8 +1301,25 @@ pub async fn handle_request(
                 }
             }
 
-            // Return configured response with any custom headers
-            assemble_response(status, header_map, response_body)
+            // The stall's hold (#151) runs after recording, so the log shows
+            // the fault while the client is still waiting on it.
+            if let Some(outcome) = &faulted {
+                match outcome.stall_ms {
+                    Some(Some(ms)) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    // The client's own timeout is what ends an unbounded stall.
+                    Some(None) => std::future::pending::<()>().await,
+                    None => {}
+                }
+            }
+
+            // The matched path's outcome: a faulted response when a fired
+            // fault replaced it, the configured response otherwise.
+            match faulted {
+                Some(outcome) => outcome.response,
+                None => assemble_response(status, header_map, response_body),
+            }
         }
         None => {
             // Gap-fill a CORS preflight before writing this off as a miss: the
@@ -1922,6 +1984,7 @@ fn describe_mock_entry(
             "body": mock.body.is_some(),
         },
         "delay_ms": mock.delay_ms,
+        "fault": mock.fault,
         "sequence_steps": mock.sequence.as_ref().map(|s| s.len()),
         "response_headers": mock.response_headers.as_ref().map_or(0, |h| h.len()),
         "consume_body": mock.consume_body,
@@ -3185,10 +3248,219 @@ fn declared_content_type(headers: &HeaderMap) -> &str {
 
 /// Put an already-resolved status, header set, and body on the wire.
 fn assemble_response(status: StatusCode, header_map: HeaderMap, body: Bytes) -> Response {
-    let mut res = Response::new(Body::from(body));
+    response_with_body(status, header_map, Body::from(body))
+}
+
+/// The same, for a body that streams — including one that is built to fail,
+/// which is how a fault aborts a connection on the wire (#151).
+fn response_with_body(status: StatusCode, header_map: HeaderMap, body: Body) -> Response {
+    let mut res = Response::new(body);
     *res.status_mut() = status;
     *res.headers_mut() = header_map;
     res
+}
+
+/// A body stream that fails on its very first poll. This is the axum-side
+/// way to kill a connection: hyper discards the buffered response head when
+/// the body errors before the first chunk, so the client's socket closes
+/// with no response bytes at all.
+fn erroring_body(reason: &'static str) -> Body {
+    Body::from_stream(futures_util::stream::once(async move {
+        Err::<Bytes, _>(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            reason,
+        ))
+    }))
+}
+
+/// The body `malformed_body` serves. Deliberately unparsable — an
+/// unconditional double comma, not just truncation, so even lenient
+/// streaming parsers must reject it — and named, so a reader of the raw
+/// bytes sees it was Mimic and not the network.
+const MALFORMED_BODY: &str = r#"{"mimic": "fault", "detail": "deliberately invalid JSON",,)"#;
+
+/// How long a truncated response holds the connection open after sending its
+/// prefix, before aborting it — long enough that the prefix is certain to be
+/// on the wire, short enough not to slow a test run; see `fault_outcome`.
+const TRUNCATE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// What a fired fault (#151) hands back: the response the client gets, plus
+/// the fields the request log needs so a faulted request doesn't read as a
+/// clean one (`response_status` 0, or the substituted status, and a
+/// `match_explanation` that says a fault was injected).
+struct FaultOutcome {
+    response: Response,
+    /// `0` when the wire carried no usable status (connection-level faults),
+    /// or the substituted status for a `status` fault.
+    record_status: u16,
+    recorded_body: String,
+    /// The response headers as recorded: the real ones when they went out,
+    /// empty when the connection died before anything was sent.
+    recorded_headers: HashMap<String, String>,
+    /// The stall's hold: `Some(Some(ms))` bounded, `Some(None)` unbounded,
+    /// `None` for every other fault kind. Applied by the caller after the
+    /// request is recorded, so the log shows the fault while the client is
+    /// still waiting.
+    stall_ms: Option<Option<u64>>,
+    explanation: String,
+}
+
+/// Build the outcome of one fired fault. Deliberately synchronous: the
+/// response is pre-built (for a stall it is the abort that fires after the
+/// bound) and nothing waits here, so recording happens before the client
+/// would ever observe the fault.
+fn fault_outcome(
+    fault: &FaultConfig,
+    status: StatusCode,
+    header_map: &HeaderMap,
+    body: &Bytes,
+    normal_recorded_body: &str,
+) -> FaultOutcome {
+    match fault.kind {
+        FaultKind::Status => {
+            let substitute = fault.status.unwrap_or(200);
+            let substituted =
+                StatusCode::from_u16(substitute).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let overridden = fault
+                .response
+                .as_ref()
+                .map(|value| Bytes::from(serde_json::to_string(value).unwrap_or_default()));
+            let recorded_body = overridden.as_ref().map_or_else(
+                || normal_recorded_body.to_string(),
+                |bytes| recorded_response_body(bytes, declared_content_type(header_map), None),
+            );
+            FaultOutcome {
+                response: response_with_body(
+                    substituted,
+                    header_map.clone(),
+                    Body::from(overridden.unwrap_or_else(|| body.clone())),
+                ),
+                record_status: substituted.as_u16(),
+                recorded_body,
+                recorded_headers: recorded_response_headers(header_map),
+                stall_ms: None,
+                explanation: format!(
+                    "fault injected: status {} substituted for {}",
+                    substitute,
+                    status.as_u16()
+                ),
+            }
+        }
+        FaultKind::EmptyResponse => FaultOutcome {
+            response: response_with_body(status, header_map.clone(), Body::from(Bytes::new())),
+            record_status: 0,
+            recorded_body: "<empty response: no body bytes were sent>".to_string(),
+            recorded_headers: recorded_response_headers(header_map),
+            stall_ms: None,
+            explanation: "fault injected: empty_response".to_string(),
+        },
+        FaultKind::MalformedBody => {
+            let mut headers = header_map.clone();
+            headers.insert(
+                CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            FaultOutcome {
+                response: response_with_body(
+                    status,
+                    headers.clone(),
+                    Body::from(Bytes::from_static(MALFORMED_BODY.as_bytes())),
+                ),
+                record_status: 0,
+                recorded_body: MALFORMED_BODY.to_string(),
+                recorded_headers: recorded_response_headers(&headers),
+                stall_ms: None,
+                explanation: "fault injected: malformed_body".to_string(),
+            }
+        }
+        FaultKind::TruncatedBody if body.is_empty() => {
+            // Nothing to truncate: an empty body already is the shortest
+            // thing MIME allows, so the fault degrades to an empty response.
+            FaultOutcome {
+                response: response_with_body(status, header_map.clone(), Body::from(Bytes::new())),
+                record_status: 0,
+                recorded_body: "<truncated response: nothing was sent>".to_string(),
+                recorded_headers: recorded_response_headers(header_map),
+                stall_ms: None,
+                explanation: "fault injected: truncated_body".to_string(),
+            }
+        }
+        FaultKind::TruncatedBody => {
+            let advertised = body.len();
+            // The client gets roughly half — always at least one byte, so
+            // the cut is observable on any body, however short.
+            let cut = (advertised / 2).max(1);
+            let mut headers = header_map.clone();
+            // Advertise the body's real length; the stream below then refuses
+            // to deliver it, and hyper closes the connection mid-body.
+            if let Ok(value) = axum::http::HeaderValue::from_str(&advertised.to_string()) {
+                headers.insert(CONTENT_LENGTH, value);
+            }
+            let prefix = body.slice(..cut);
+            let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(prefix) });
+            // The abort yields once more than it must: hyper flushes the
+            // buffered head and prefix only when a body poll comes up
+            // pending, so the prefix is written out *before* the connection
+            // dies — without the hold, the abort happens in the same poll
+            // cycle and the client would see a clean close with no bytes,
+            // indistinguishable from `connection_reset`. The hold is also
+            // what a natural truncation looks like: the client reads the
+            // prefix, then waits for the rest that never comes.
+            let abort = futures_util::stream::once(async {
+                tokio::time::sleep(TRUNCATE_HOLD).await;
+                Err::<Bytes, std::io::Error>(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "mimic fault injection: truncated_body",
+                ))
+            });
+            let stream = futures_util::stream::StreamExt::chain(first, abort);
+            FaultOutcome {
+                response: response_with_body(status, headers.clone(), Body::from_stream(stream)),
+                record_status: 0,
+                recorded_body: format!(
+                    "<truncated response: {} of {} bytes sent>",
+                    cut, advertised
+                ),
+                recorded_headers: recorded_response_headers(&headers),
+                stall_ms: None,
+                explanation: format!(
+                    "fault injected: truncated_body (sent {} of {} bytes)",
+                    cut, advertised
+                ),
+            }
+        }
+        FaultKind::ConnectionReset => FaultOutcome {
+            response: response_with_body(
+                status,
+                header_map.clone(),
+                erroring_body("mimic fault injection: connection_reset"),
+            ),
+            record_status: 0,
+            recorded_body: "<connection reset: no response was sent>".to_string(),
+            recorded_headers: HashMap::new(),
+            stall_ms: None,
+            explanation: "fault injected: connection_reset".to_string(),
+        },
+        FaultKind::Stall => FaultOutcome {
+            response: response_with_body(
+                status,
+                header_map.clone(),
+                erroring_body("mimic fault injection: stall"),
+            ),
+            record_status: 0,
+            recorded_body: match fault.duration_ms {
+                Some(ms) => format!("<stalled {} ms, then closed with no response>", ms),
+                None => "<stalled with no bound; no response will be sent>".to_string(),
+            },
+            recorded_headers: HashMap::new(),
+            stall_ms: Some(fault.duration_ms),
+            explanation: match fault.duration_ms {
+                Some(ms) => format!("fault injected: stall ({} ms)", ms),
+                None => "fault injected: stall (no bound; closed only by the client giving up)"
+                    .to_string(),
+            },
+        },
+    }
 }
 
 /// The response a matched mock will serve, once a sequence step (if any) has
@@ -3204,6 +3476,10 @@ struct ResolvedResponse {
     template: bool,
     template_escape: bool,
     delay_ms: Option<u64>,
+    /// The fault declared where the response came from: the step's own, or
+    /// the mock's when no sequence step resolved. `None` when neither side
+    /// declares one.
+    fault: Option<FaultConfig>,
 }
 
 /// Pick the current sequence step and advance the counter.
@@ -3229,6 +3505,7 @@ async fn advance_sequence(
         template: step.template.unwrap_or(false),
         template_escape: step.template_escape.unwrap_or(true),
         delay_ms: step.delay_ms,
+        fault: step.fault.clone(),
     }
 }
 
@@ -3264,6 +3541,8 @@ pub async fn admin_dashboard() -> Html<&'static str> {
 
 #[cfg(test)]
 mod cors_tests;
+#[cfg(test)]
+mod fault_tests;
 #[cfg(test)]
 mod parsing_tests;
 #[cfg(test)]

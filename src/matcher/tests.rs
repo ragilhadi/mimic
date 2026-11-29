@@ -610,6 +610,7 @@ fn test_find_matching_mock_returns_index() {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     };
 
     let mocks = HashMap::from([(
@@ -742,6 +743,7 @@ fn path_param_mock(path: &str, response: serde_json::Value) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 
@@ -1268,6 +1270,7 @@ fn plain_mock(method: &str, path: &str, marker: &str) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 

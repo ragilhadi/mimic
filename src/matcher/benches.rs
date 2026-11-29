@@ -64,6 +64,7 @@ fn bench_path_pattern() {
                 template: None,
                 response_bytes: None,
                 template_escape: None,
+                fault: None,
             }],
         );
     }
@@ -90,6 +91,7 @@ fn bench_path_pattern() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 

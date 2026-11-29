@@ -23,6 +23,7 @@ fn mock(method: &str, path: &str, marker: &str, tags: &[&str]) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 

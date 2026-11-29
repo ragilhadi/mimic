@@ -1078,6 +1078,16 @@ fn load_mock_element(
         );
     }
 
+    // Fault configs that cannot do what they say (#151): the same rules
+    // `mimic validate` reports as errors, warned about here so a running
+    // server says so too. Unknown fault *types* are refused above, at parse:
+    // `FaultKind` is an enum and a misspelling fails deserialization.
+    if let Some(fault) = &mock.fault {
+        if let Some(problem) = fault.validate() {
+            warn!("{}: {}", label, problem);
+        }
+    }
+
     for (index, step) in mock.sequence.iter_mut().flatten().enumerate() {
         step.response_bytes = None;
         if !crate::types::is_valid_status(step.status) {
@@ -1085,6 +1095,11 @@ fn load_mock_element(
                 "{}: sequence step {} has status {}, outside 100-599, and will be served as 200 OK",
                 label, index, step.status
             );
+        }
+        if let Some(fault) = &step.fault {
+            if let Some(problem) = fault.validate() {
+                warn!("{}: sequence step {}: {}", label, index, problem);
+            }
         }
         let Some(file) = step.response_file.clone() else {
             continue;
@@ -1752,6 +1767,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         };
 
         let key = create_mock_key(&mock.method, &mock.path);

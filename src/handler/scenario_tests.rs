@@ -25,6 +25,7 @@ fn mock(method: &str, path: &str, marker: &str, tags: &[&str]) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 
@@ -213,6 +214,7 @@ async fn switching_scenarios_does_not_reset_sequence_counters() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
             repeat: false,
         },
         SequenceStep {
@@ -223,6 +225,7 @@ async fn switching_scenarios_does_not_reset_sequence_counters() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
             repeat: false,
         },
         SequenceStep {
@@ -233,6 +236,7 @@ async fn switching_scenarios_does_not_reset_sequence_counters() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
             repeat: true,
         },
     ]);

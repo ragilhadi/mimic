@@ -1495,6 +1495,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }
     }
 
