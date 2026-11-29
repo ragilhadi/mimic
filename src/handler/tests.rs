@@ -34,6 +34,7 @@ fn create_test_state() -> AppState {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -60,6 +61,7 @@ fn create_test_state() -> AppState {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -86,6 +88,7 @@ fn create_test_state() -> AppState {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -325,6 +328,7 @@ async fn test_handle_request_explicit_head_mock_is_unaffected() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
     let response = handle_request(
@@ -370,6 +374,7 @@ async fn test_handle_request_head_fallback_serves_a_pattern_route() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
     let state = AppState::new(Arc::new(tokio::sync::RwLock::new(mocks)));
@@ -428,6 +433,7 @@ async fn test_handle_request_head_fallback_bumps_the_get_mocks_state() {
                     template: None,
                     response_bytes: None,
                     template_escape: None,
+                    fault: None,
                     repeat: false,
                 },
                 SequenceStep {
@@ -438,6 +444,7 @@ async fn test_handle_request_head_fallback_bumps_the_get_mocks_state() {
                     template: None,
                     response_bytes: None,
                     template_escape: None,
+                    fault: None,
                     repeat: true,
                 },
             ]),
@@ -446,6 +453,7 @@ async fn test_handle_request_head_fallback_bumps_the_get_mocks_state() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
     let state = AppState::new(Arc::new(tokio::sync::RwLock::new(mocks)));
@@ -571,6 +579,7 @@ async fn test_query_param_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -623,6 +632,7 @@ async fn test_query_param_regex_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -685,6 +695,7 @@ async fn test_header_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -745,6 +756,7 @@ async fn test_header_prefix_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -806,6 +818,7 @@ async fn test_json_body_exact_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -858,6 +871,7 @@ async fn test_json_body_partial_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -928,6 +942,7 @@ async fn test_combined_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -988,6 +1003,7 @@ async fn test_template_interpolates_body_query_and_header() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1039,6 +1055,7 @@ async fn test_template_query_param_decodes_plus_as_a_space() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1097,6 +1114,7 @@ async fn test_form_body_with_a_plus_encoded_space_matches_and_templates() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1158,6 +1176,7 @@ async fn test_template_nested_body_field() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1201,6 +1220,7 @@ async fn test_template_missing_variable_renders_empty_string() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1263,6 +1283,7 @@ async fn test_template_in_sequence_step_response() {
                 template: None,
                 response_bytes: None,
                 template_escape: None,
+                fault: None,
                 repeat: true,
             }]),
             tags: Vec::new(),
@@ -1270,6 +1291,7 @@ async fn test_template_in_sequence_step_response() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1318,6 +1340,7 @@ async fn test_faker_templates_render_fresh_values_per_call() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1380,6 +1403,7 @@ async fn test_faker_template_in_sequence_step_response() {
                 template: None,
                 response_bytes: None,
                 template_escape: None,
+                fault: None,
                 repeat: true,
             }]),
             tags: Vec::new(),
@@ -1387,6 +1411,7 @@ async fn test_faker_template_in_sequence_step_response() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1444,6 +1469,7 @@ async fn test_faker_is_never_used_for_matching() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1504,6 +1530,7 @@ async fn test_path_param_matches_and_templates_into_response() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1551,6 +1578,7 @@ async fn test_path_param_brace_syntax_multiple_params() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1594,6 +1622,7 @@ async fn test_exact_path_wins_over_path_param_pattern() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
     mocks.insert(
@@ -1619,6 +1648,7 @@ async fn test_exact_path_wins_over_path_param_pattern() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1682,6 +1712,7 @@ async fn test_path_param_sequence_shared_across_ids() {
                     template: None,
                     response_bytes: None,
                     template_escape: None,
+                    fault: None,
                     repeat: false,
                 },
                 SequenceStep {
@@ -1692,6 +1723,7 @@ async fn test_path_param_sequence_shared_across_ids() {
                     template: None,
                     response_bytes: None,
                     template_escape: None,
+                    fault: None,
                     repeat: true,
                 },
             ]),
@@ -1700,6 +1732,7 @@ async fn test_path_param_sequence_shared_across_ids() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1758,6 +1791,7 @@ async fn test_no_path_param_match_returns_404() {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }],
     );
 
@@ -1812,6 +1846,7 @@ async fn test_multiple_mocks_same_path_body_differentiation() {
                 template: None,
                 response_bytes: None,
                 template_escape: None,
+                fault: None,
             },
             MockConfig {
                 method: "POST".to_string(),
@@ -1838,6 +1873,7 @@ async fn test_multiple_mocks_same_path_body_differentiation() {
                 template: None,
                 response_bytes: None,
                 template_escape: None,
+                fault: None,
             },
         ],
     );
@@ -2124,6 +2160,7 @@ fn sequence_mock(path: &str, steps: Vec<SequenceStep>) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 
@@ -2136,6 +2173,7 @@ fn step(status: u16, body: serde_json::Value) -> SequenceStep {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
         repeat: false,
     }
 }
@@ -2292,6 +2330,7 @@ async fn test_sequence_counters_independent_per_variant() {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     };
     let mocks = HashMap::from([(
         "POST:/login".to_string(),
@@ -2803,6 +2842,7 @@ fn body_mock(path: &str, consume_body: bool) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 
@@ -2928,6 +2968,7 @@ fn dash_mock(method: &str, path: &str, source: Option<&str>) -> MockConfig {
         template: None,
         response_bytes: None,
         template_escape: None,
+        fault: None,
     }
 }
 
@@ -3132,6 +3173,7 @@ fn dash_sequence_mock() -> MockConfig {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
             repeat: false,
         },
         SequenceStep {
@@ -3142,6 +3184,7 @@ fn dash_sequence_mock() -> MockConfig {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
             repeat: false,
         },
         SequenceStep {
@@ -3152,6 +3195,7 @@ fn dash_sequence_mock() -> MockConfig {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
             repeat: true,
         },
     ]);

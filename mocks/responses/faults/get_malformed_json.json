@@ -1,0 +1,9 @@
+{
+  "method": "GET",
+  "path": "/malformed-json",
+  "status": 200,
+  "response": { "ok": true },
+  "fault": {
+    "type": "malformed_body"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "method": "POST",
+  "path": "/api/submit-fault",
+  "status": 200,
+  "response": { "ok": true },
+  "sequence": [
+    { "status": 200, "response": { "accepted": 1 } },
+    { "status": 200, "response": { "accepted": 2 }, "fault": { "type": "empty_response" } },
+    { "status": 200, "response": { "accepted": 3 }, "repeat": true }
+  ]
+}

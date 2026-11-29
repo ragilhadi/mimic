@@ -716,6 +716,7 @@ pub fn generate_mocks(
                         template: None,
                         response_bytes: None,
                         template_escape: None,
+                        fault: None,
                         source_index: None,
                     },
                 ));

@@ -60,7 +60,7 @@ Stop the server with `docker stop mimic`.
 ## Features
 
 - **Match requests** by method, path parameters, query parameters, headers, or body.
-- **Test failure and recovery** with response delays, sequences, and switchable scenarios.
+- **Test failure and recovery** with response delays, sequences, faults (connection resets, truncated or malformed bodies, probabilistic status failures), and switchable scenarios.
 - **Verify requests** through the admin API, including call counts and explanations for unmatched requests.
 - **Reuse API definitions** by importing OpenAPI specs or recording and replaying upstream responses.
 
@@ -71,6 +71,7 @@ Stop the server with `docker stop mimic`.
 | [Routes](mocks/routes/) | [List users](mocks/routes/get_users.json), [group several order routes in one file](mocks/routes/orders.json) |
 | [Request matching](mocks/matching/) | [Match a header](mocks/matching/headers/get_api_with_header_regex.json), [require a query parameter to be absent](mocks/matching/query/get_query_without_search.json), [match a JSON body](mocks/matching/body/post_json_exact_match.json) |
 | [Responses](mocks/responses/) | [Serve a CSV file](mocks/responses/files/get_report_export.json), [render a response template](mocks/responses/templates/post_users_templated.json), [test retries with a response sequence](mocks/responses/timing/post_sequence_retry.json) |
+| [Faults](mocks/responses/faults/) | [Fail 25% of calls with a 503](mocks/responses/faults/get_flaky_upstream.json), [reset the connection](mocks/responses/faults/get_connection_reset.json), [truncate the response body](mocks/responses/faults/get_truncated_body.json) |
 
 ## Resource usage
 

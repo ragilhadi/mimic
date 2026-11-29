@@ -340,6 +340,14 @@ pub struct MockConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<Vec<SequenceStep>>,
 
+    /// A fault to inject instead of the mock's normal response (#151):
+    /// a connection reset, an empty or malformed body, a truncated body,
+    /// a stall, or — with `probability` — a substituted status. When a
+    /// sequence is configured, a step's own `fault` wins, exactly like
+    /// `delay_ms`; see [`FaultConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<FaultConfig>,
+
     /// A stateful CRUD collection (#153): this mock declares an in-memory
     /// REST resource the handler serves directly. Everything else on the
     /// config (method, status, response, matchers) is ignored — the
@@ -426,6 +434,168 @@ impl DelayConfig {
     }
 }
 
+// ============================================================================
+// Fault Injection (#151)
+// ============================================================================
+
+/// The kind of fault a [`FaultConfig`] injects — one of six client-facing
+/// failure modes a well-behaved mock could never produce on its own:
+/// a response that is slow or merely well-formed is not one of them; a
+/// response that is not valid HTTP at all is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultKind {
+    /// Drop the connection with no response at all — not even a status line.
+    /// Exercises a client's transport-layer error handling: connection error
+    /// classification, retry-on-reset logic.
+    ConnectionReset,
+    /// Answer with headers only and an empty body (`Content-Length: 0`).
+    /// Exercises empty-body handling in a client that expects a document.
+    EmptyResponse,
+    /// Send normal headers with `Content-Type: application/json` and a body
+    /// that is not valid JSON. Exercises the client's parser error path.
+    MalformedBody,
+    /// Advertise the body's full `Content-Length`, send a prefix, then close.
+    /// Exercises partial-read and incomplete-transfer detection.
+    TruncatedBody,
+    /// Accept the request and never answer. Bounded by `duration_ms` when
+    /// given — the connection is still then closed with no bytes sent — and
+    /// unbounded otherwise, until the client gives up.
+    Stall,
+    /// Serve a different status (and optionally a different body) than the
+    /// mock declares — the "fails 10 % of the time with a 503" case.
+    Status,
+}
+
+/// A fault a mock injects instead of (or probabilistically on top of) its
+/// normal response, at the mock level or per [`SequenceStep`].
+///
+/// ```json
+/// "fault": {
+///   "type": "status",
+///   "status": 503,
+///   "probability": 0.25,
+///   "response": {"error": "unavailable"}
+/// }
+/// ```
+///
+/// All fault types accept `probability` (the chance the fault fires on a
+/// given request, default `1.0` — always) and `seed`. With a `seed`, the
+/// draw for request *n* of a mock is derived from `seed + n`, the same
+/// sequence of requests produces the same pattern across server restarts,
+/// and probabilistic fault tests become reproducible. Without one, the draw
+/// comes from the same global source `delay_ms` ranges sample.
+///
+/// Fields beyond `probability`/`seed` belong to one kind each: `status` and
+/// `response` to [`FaultKind::Status`] (`response` falls back to the mock's
+/// own body), `duration_ms` to [`FaultKind::Stall`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaultConfig {
+    /// Which failure mode to inject.
+    #[serde(rename = "type")]
+    pub kind: FaultKind,
+
+    /// The chance this fault fires on a given request, in `0.0..=1.0`.
+    /// Defaults to `1.0`: a fault is deterministic unless asked to gamble.
+    #[serde(default = "default_fault_probability")]
+    pub probability: f64,
+
+    /// Reproducible-run seed; see the struct docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+
+    /// The status [`FaultKind::Status`] substitutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+
+    /// The body [`FaultKind::Status`] substitutes, as JSON. Absent keeps the
+    /// mock's normal body under the substituted status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
+
+    /// How long [`FaultKind::Stall`] holds the connection before closing it
+    /// with nothing sent. Absent stalls until the client gives up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// [`FaultConfig::probability`] when a fault does not state one.
+fn default_fault_probability() -> f64 {
+    1.0
+}
+
+impl FaultConfig {
+    /// Whether the fault fires for this request: draw a uniform sample from
+    /// `[0, 1)` — from the mock's seeded stream when `seed` is set (position
+    /// `draw_index`, the mock's request count so far, so patterns repeat
+    /// across restarts), otherwise from the global source `delay_ms` ranges
+    /// share — and fire when it lands under `probability`.
+    ///
+    /// `probability` of `0.0` never fires and `1.0` always does, because the
+    /// sample is drawn from `[0, 1)`.
+    pub fn fires(&self, draw_index: u64) -> bool {
+        let roll = match self.seed {
+            Some(seed) => {
+                use rand::SeedableRng;
+                let mut rng = rand::rngs::StdRng::seed_from_u64(seed.wrapping_add(draw_index));
+                rng.random::<f64>()
+            }
+            None => rand::rng().random::<f64>(),
+        };
+        roll < self.probability
+    }
+
+    /// A short label for logs and `match_explanation`: the kind, plus the
+    /// parts a reader needs to reconstruct what the client saw.
+    pub fn label(&self) -> String {
+        match self.kind {
+            FaultKind::ConnectionReset => "connection_reset".to_string(),
+            FaultKind::EmptyResponse => "empty_response".to_string(),
+            FaultKind::MalformedBody => "malformed_body".to_string(),
+            FaultKind::TruncatedBody => "truncated_body".to_string(),
+            FaultKind::Status => format!("status {}", self.status.unwrap_or(200)),
+            FaultKind::Stall => match self.duration_ms {
+                Some(ms) => format!("stall {ms}ms"),
+                None => "stall".to_string(),
+            },
+        }
+    }
+
+    /// What is wrong with this config, or `None` when a server could serve
+    /// every behaviour it declares. Kept next to the struct so the loader,
+    /// `mimic validate`, and runtime mock registration cannot drift apart on
+    /// the rules: probabilities outside `0.0..=1.0` (including NaN), a
+    /// `status` fault without a valid substitute status, and a stall bound.
+    pub fn validate(&self) -> Option<String> {
+        if !(0.0..=1.0).contains(&self.probability) {
+            return Some(format!(
+                "fault `probability` must be within 0.0 and 1.0 (got {})",
+                self.probability
+            ));
+        }
+        if self.kind == FaultKind::Status {
+            match self.status {
+                Some(status) if crate::types::is_valid_status(status) => {}
+                Some(status) => {
+                    return Some(format!(
+                        "fault type `status` declares status {}, which is not a valid \
+                         HTTP status code (100-599)",
+                        status
+                    ));
+                }
+                None => {
+                    return Some(
+                        "fault type `status` requires a `status` field: the code to \
+                         substitute"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        None
+    }
+}
+
 /// One step in a stateful response sequence
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SequenceStep {
@@ -449,6 +619,15 @@ pub struct SequenceStep {
     /// [`MockConfig::template_escape`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_escape: Option<bool>,
+
+    /// A fault this step injects when its turn comes, instead of this
+    /// step's own status/response. When a step declares none, the mock's
+    /// top-level `fault` applies to the step too — the same precedence
+    /// `delay_ms` follows — so an "ok, ok, reset, ok" pattern is written by
+    /// putting the fault on the one step and leaving the mock-level fault
+    /// off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<FaultConfig>,
 
     /// The bytes of this step's `response_file`, read at load time.
     #[serde(skip)]
@@ -885,6 +1064,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -970,6 +1150,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         };
 
         let cloned = config.clone();
@@ -1004,6 +1185,7 @@ mod tests {
                 template: None,
                 response_bytes: None,
                 template_escape: None,
+                fault: None,
             }],
         );
 
@@ -1088,6 +1270,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -1183,6 +1366,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         };
         assert!(!simple.has_advanced_matchers());
 
@@ -1207,6 +1391,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         };
         assert!(with_query.has_advanced_matchers());
     }
@@ -1381,6 +1566,207 @@ mod tests {
     }
 
     // ========================================================================
+    // FaultConfig (#151)
+    // ========================================================================
+
+    #[test]
+    fn test_fault_config_defaults() {
+        let json = r#"{"type": "connection_reset"}"#;
+        let fault: FaultConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(fault.kind, FaultKind::ConnectionReset);
+        // Default probability is 1.0: a fault fires unless told to gamble
+        assert_eq!(fault.probability, 1.0);
+        assert_eq!(fault.seed, None);
+        assert_eq!(fault.status, None);
+        assert_eq!(fault.response, None);
+        assert_eq!(fault.duration_ms, None);
+
+        // Absent fields do not leak back onto the wire
+        let serialized = serde_json::to_string(&fault).unwrap();
+        assert!(!serialized.contains("seed"), "{serialized}");
+        assert!(!serialized.contains("status "), "{serialized}");
+    }
+
+    #[test]
+    fn test_fault_config_all_kinds_parse() {
+        for kind in [
+            "connection_reset",
+            "empty_response",
+            "malformed_body",
+            "truncated_body",
+            "stall",
+            "status",
+        ] {
+            let json = format!(r#"{{"type": "{}"}}"#, kind);
+            let fault: FaultConfig = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("{} should parse: {}", kind, e));
+            assert_eq!(fault.probability, 1.0, "{}", kind);
+        }
+    }
+
+    #[test]
+    fn test_fault_config_unknown_type_is_a_parse_error() {
+        let json = r#"{"type": "conection_reset"}"#;
+        let parsed: Result<FaultConfig, _> = serde_json::from_str(json);
+        assert!(parsed.is_err(), "a misspelled fault type must not parse");
+    }
+
+    #[test]
+    fn test_fault_config_status_fault_fields() {
+        let json = r#"{
+            "type": "status",
+            "status": 503,
+            "probability": 0.25,
+            "response": {"error": "unavailable"}
+        }"#;
+        let fault: FaultConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(fault.kind, FaultKind::Status);
+        assert_eq!(fault.status, Some(503));
+        assert_eq!(
+            fault.response,
+            Some(serde_json::json!({"error": "unavailable"}))
+        );
+        assert_eq!(fault.label(), "status 503");
+    }
+
+    #[test]
+    fn test_fault_config_stall_duration() {
+        let fault: FaultConfig =
+            serde_json::from_str(r#"{"type":"stall","duration_ms":500}"#).unwrap();
+        assert_eq!(fault.duration_ms, Some(500));
+        assert_eq!(fault.label(), "stall 500ms");
+        let unbounded: FaultConfig = serde_json::from_str(r#"{"type":"stall"}"#).unwrap();
+        assert_eq!(unbounded.duration_ms, None);
+        assert_eq!(unbounded.label(), "stall");
+    }
+
+    #[test]
+    fn test_fault_fires_always_and_never_at_the_bounds() {
+        let always = FaultConfig {
+            kind: FaultKind::ConnectionReset,
+            probability: 1.0,
+            seed: None,
+            status: None,
+            response: None,
+            duration_ms: None,
+        };
+        let never = FaultConfig {
+            kind: FaultKind::ConnectionReset,
+            probability: 0.0,
+            seed: None,
+            status: None,
+            response: None,
+            duration_ms: None,
+        };
+        for draw_index in 0..100 {
+            assert!(always.fires(draw_index), "1.0 must always fire");
+            assert!(!never.fires(draw_index), "0.0 must never fire");
+        }
+    }
+
+    #[test]
+    fn test_fault_seeded_draws_are_reproducible() {
+        let fault = FaultConfig {
+            kind: FaultKind::ConnectionReset,
+            probability: 0.5,
+            seed: Some(42),
+            status: None,
+            response: None,
+            duration_ms: None,
+        };
+        let first_run: Vec<bool> = (0..64).map(|index| fault.fires(index)).collect();
+        let second_run: Vec<bool> = (0..64).map(|index| fault.fires(index)).collect();
+        assert_eq!(first_run, second_run, "same seed, same pattern");
+
+        // A deterministic stream of 50/50 draws still lands near half over
+        // a run of 64: generous bounds only, the point is the pattern holds.
+        let fired = first_run.iter().filter(|fired| **fired).count();
+        assert!(
+            (8..=56).contains(&fired),
+            "seeded 50/50 fires {fired}/64 — suspicious"
+        );
+
+        let other = FaultConfig {
+            seed: Some(43),
+            ..fault.clone()
+        };
+        let third_run: Vec<bool> = (0..64).map(|index| other.fires(index)).collect();
+        assert_ne!(first_run, third_run, "a different seed draws differently");
+    }
+
+    #[test]
+    fn test_fault_validate_rejects_probabilities_out_of_range() {
+        for probability in [-0.1, 1.5, f64::NAN] {
+            let fault = FaultConfig {
+                kind: FaultKind::ConnectionReset,
+                probability,
+                seed: None,
+                status: None,
+                response: None,
+                duration_ms: None,
+            };
+            let problem = fault
+                .validate()
+                .unwrap_or_else(|| panic!("probability {probability} must be rejected"));
+            assert!(problem.contains("probability"), "{}", problem);
+        }
+        let one = FaultConfig {
+            kind: FaultKind::Status,
+            probability: 1.0,
+            seed: None,
+            status: Some(503),
+            response: None,
+            duration_ms: None,
+        };
+        assert_eq!(one.validate(), None);
+    }
+
+    #[test]
+    fn test_fault_validate_requires_a_valid_substitute_status() {
+        let missing = FaultConfig {
+            kind: FaultKind::Status,
+            probability: 1.0,
+            seed: None,
+            status: None,
+            response: None,
+            duration_ms: None,
+        };
+        let problem = missing.validate().expect("no status is invalid");
+        assert!(problem.contains("`status` field"), "{}", problem);
+
+        let out_of_range = FaultConfig {
+            status: Some(700),
+            ..missing
+        };
+        let problem = out_of_range.validate().expect("700 is invalid");
+        assert!(problem.contains("100-599"), "{}", problem);
+    }
+
+    #[test]
+    fn test_mock_config_deserializes_fault_at_both_levels() {
+        let json = r#"{
+            "method": "GET",
+            "path": "/flaky",
+            "status": 200,
+            "response": {"ok": true},
+            "fault": {"type": "connection_reset", "probability": 0.1},
+            "sequence": [
+                {"status": 200, "response": {"ok": true}, "fault": {"type": "truncated_body"}},
+                {"status": 200, "response": {"ok": true}}
+            ]
+        }"#;
+        let config: MockConfig = serde_json::from_str(json).unwrap();
+        let fault = config.fault.expect("mock-level fault");
+        assert_eq!(fault.kind, FaultKind::ConnectionReset);
+        assert_eq!(fault.probability, 0.1);
+
+        let steps = config.sequence.unwrap();
+        let step_fault = steps[0].fault.as_ref().expect("step fault");
+        assert_eq!(step_fault.kind, FaultKind::TruncatedBody);
+        assert!(steps[1].fault.is_none(), "a step may stay faultless");
+    }
+
+    // ========================================================================
     // RequestRecord: the admin API's wire shape
     // ========================================================================
 
@@ -1520,6 +1906,7 @@ mod tests {
             template: None,
             response_bytes: None,
             template_escape: None,
+            fault: None,
         }
     }
 

@@ -175,6 +175,257 @@ fn empty_mocks_dir() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+// =========================================================================
+// Fault injection (#151) — what a raw TCP client actually observes
+// =========================================================================
+
+/// One raw exchange with a server: sends `raw_request`, reads until the
+/// connection ends, and reports the bytes received plus whether the socket
+/// was torn down with a reset. A two-second read timeout bounds every fault,
+/// so a server that stops answering without closing still completes.
+fn raw_exchange(port: u16, raw_request: &str) -> (Vec<u8>, bool) {
+    use std::io::Write;
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(2000)))
+        .expect("read timeout");
+    stream
+        .write_all(
+            format!("{raw_request}\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .expect("write request");
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                return (bytes, true);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                break
+            }
+            Err(_) => break,
+        }
+    }
+    (bytes, false)
+}
+
+#[test]
+fn fault_injection_is_observable_over_a_raw_tcp_connection() {
+    let dir = empty_mocks_dir();
+    let write = |name: &str, body: &str| std::fs::write(dir.path().join(name), body).unwrap();
+    write(
+        "up.json",
+        r#"{"method":"GET","path":"/up","status":200,"response":{"ok":true}}"#,
+    );
+    write(
+        "reset.json",
+        r#"{"method":"GET","path":"/fault-reset","status":200,"response":{"ok":true},
+             "fault":{"type":"connection_reset"}}"#,
+    );
+    write(
+        "empty.json",
+        r#"{"method":"GET","path":"/fault-empty","status":200,"response":{"ok":true},
+             "fault":{"type":"empty_response"}}"#,
+    );
+    write(
+        "malformed.json",
+        r#"{"method":"GET","path":"/fault-malformed","status":200,"response":{"ok":true},
+             "fault":{"type":"malformed_body"}}"#,
+    );
+    write(
+        "truncated.json",
+        r#"{"method":"GET","path":"/fault-truncated","status":200,
+             "response":{"id":1,"name":"0123456789012345678901234567890123456789"},
+             "fault":{"type":"truncated_body"}}"#,
+    );
+    write(
+        "stall.json",
+        r#"{"method":"GET","path":"/fault-stall","status":200,"response":{"ok":true},
+             "fault":{"type":"stall","duration_ms":400}}"#,
+    );
+    write(
+        "status.json",
+        r#"{"method":"GET","path":"/fault-status","status":200,"response":{"ok":true},
+             "fault":{"type":"status","status":503,"response":{"error":"unavailable"}}}"#,
+    );
+    write(
+        "seq.json",
+        r#"{"method":"GET","path":"/fault-seq","status":200,"response":{"ok":true},
+             "sequence":[
+               {"status":200,"response":{"step":1}},
+               {"status":200,"response":{"step":2},"fault":{"type":"empty_response"}},
+               {"status":200,"response":{"step":3},"repeat":true}
+             ]}"#,
+    );
+
+    let mut cmd = mimic();
+    cmd.env("MIMIC_MOCKS_DIR", dir.path());
+    let mut server = Server::start(cmd, "/up", 200);
+
+    // connection_reset: the socket closes with no HTTP bytes at all.
+    let (bytes, reset) = raw_exchange(server.port, "GET /fault-reset HTTP/1.1");
+    assert!(
+        !bytes.windows(4).any(|window| window == b"HTTP"),
+        "a connection reset must not send a response: {bytes:?}"
+    );
+    assert!(
+        bytes.is_empty() || reset,
+        "and nothing the client could have parsed survived: {bytes:?}"
+    );
+
+    // empty_response: real headers, no body.
+    let (bytes, _) = raw_exchange(server.port, "GET /fault-empty HTTP/1.1");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("HTTP/1.1 200"),
+        "empty_response still speaks HTTP: {text}"
+    );
+    assert!(
+        text.ends_with("content-length: 0\r\n\r\n") || text.ends_with("\r\n\r\n"),
+        "headers only: {text}"
+    );
+    assert!(
+        text.split_once("\r\n\r\n")
+            .map(|(_, body)| body.is_empty())
+            .unwrap_or(false),
+        "no body bytes follow the header block: {text}"
+    );
+
+    // malformed_body: valid HTTP, JSON content type, unparsable JSON.
+    let (bytes, _) = raw_exchange(server.port, "GET /fault-malformed HTTP/1.1");
+    let text = String::from_utf8_lossy(&bytes);
+    let (_, body) = text.split_once("\r\n\r\n").expect("a header block");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(body).is_err(),
+        "the body must not parse: {body}"
+    );
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "a JSON parser is the thing that must fail: {text}"
+    );
+
+    // truncated_body: the advertised Content-Length is never delivered.
+    let (bytes, _) = raw_exchange(server.port, "GET /fault-truncated HTTP/1.1");
+    let text = String::from_utf8_lossy(&bytes);
+    let advertised: usize = text
+        .to_ascii_lowercase()
+        .split("\r\n")
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .expect("a truncated response advertises its length")
+        .trim()
+        .parse()
+        .expect("the advertised length parses");
+    let (_, body) = text.split_once("\r\n\r\n").expect("a header block");
+    assert!(
+        !body.is_empty() && body.len() < advertised,
+        "a prefix, not the whole body, arrives: {}/{}",
+        body.len(),
+        advertised
+    );
+
+    // bounded stall: nothing arrives for the declared duration.
+    let started = Instant::now();
+    let (bytes, _) = raw_exchange(server.port, "GET /fault-stall HTTP/1.1");
+    assert!(
+        bytes.is_empty(),
+        "a stall answers nothing before it dies: {bytes:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(350),
+        "the client waited at least the configured bound: {:?}",
+        started.elapsed()
+    );
+
+    // status fault: a different status and body than the mock declares.
+    let (status, body) = probe_request(server.port, "GET /fault-status HTTP/1.1")
+        .expect("the status fault still answers");
+    assert_eq!(status, 503);
+    assert!(body.contains("unavailable"), "{body}");
+
+    // Per-step faults: ok, empty, ok.
+    let (status, _) =
+        probe_request(server.port, "GET /fault-seq HTTP/1.1").expect("step 1 answers normally");
+    assert_eq!(status, 200);
+    let (bytes, _) = raw_exchange(server.port, "GET /fault-seq HTTP/1.1");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.split_once("\r\n\r\n")
+            .map(|(_, body)| body.is_empty())
+            .unwrap_or(false),
+        "step 2's fault empties the body: {text}"
+    );
+    let (status, body) = probe_request(server.port, "GET /fault-seq HTTP/1.1")
+        .expect("the sequence repeats past its fault");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"step\":3"), "{body}");
+
+    // The request log marks every faulted request with status 0 (or the
+    // substituted status) and a `fault injected:` explanation.
+    let (status, log) = probe_request(server.port, "GET /admin/requests HTTP/1.1")
+        .expect("the admin API is reachable");
+    assert_eq!(status, 200, "{log}");
+    for expected in [
+        "\"response_status\":0",
+        "fault injected: connection_reset",
+        "fault injected: empty_response",
+        "fault injected: malformed_body",
+        "fault injected: truncated_body",
+        "fault injected: stall (400 ms)",
+        "fault injected: status 503 substituted for 200",
+    ] {
+        assert!(
+            log.contains(expected),
+            "the request log must record {expected} for faulted requests: {log}"
+        );
+    }
+    server.child.kill().expect("stop server");
+    server.child.wait().expect("reap server");
+}
+
+#[test]
+fn a_seeded_fault_pattern_replays_across_restarts() {
+    let dir = empty_mocks_dir();
+    std::fs::write(
+        dir.path().join("seeded.json"),
+        r#"{"method":"GET","path":"/seeded-fault","status":200,"response":{"ok":true},
+             "fault":{"type":"status","status":503,"probability":0.5,"seed":818}}"#,
+    )
+    .unwrap();
+
+    let pattern = |attempts: usize| -> Vec<Option<u16>> {
+        let mut cmd = mimic();
+        cmd.env("MIMIC_MOCKS_DIR", dir.path());
+        // Server::start's own startup probe hits this same path, so both
+        // runs consume the same draws before the loop below — and both are
+        // fresh processes, so the hit counter starts at zero both times.
+        let server = Server::start(cmd, "/seeded-fault", 200);
+        let mut pattern = Vec::new();
+        for _ in 0..attempts {
+            pattern.push(
+                probe_request(server.port, "GET /seeded-fault HTTP/1.1").map(|(status, _)| status),
+            );
+        }
+        pattern
+    };
+
+    let first = pattern(16);
+    let second = pattern(16);
+    assert_eq!(first, second, "the same seed must replay the same pattern");
+
+    let unavailable = first.iter().filter(|status| **status == Some(503)).count();
+    assert!(
+        (4..=12).contains(&unavailable),
+        "a 0.5 probability must produce a mix, got {unavailable}/16 503s: {first:?}"
+    );
+}
+
 #[test]
 fn version_flags_print_the_version_and_do_not_start_a_server() {
     for flag in ["--version", "-V"] {

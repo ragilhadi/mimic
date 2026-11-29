@@ -271,6 +271,7 @@ fn collect_findings(
         check_regexes(mock, &file, &mut findings);
         check_sequence(mock, &file, &mut findings);
         check_templates(mock, &file, &mut findings);
+        check_faults(mock, &file, &mut findings);
     }
 
     check_duplicates(result, &mut findings);
@@ -350,6 +351,7 @@ pub(crate) fn validate_runtime_mock(mock: &MockConfig, source: &str) -> Result<(
     check_status(mock, source, &mut findings);
     check_path(mock, source, &mut findings);
     check_templates(mock, source, &mut findings);
+    check_faults(mock, source, &mut findings);
     match findings
         .into_iter()
         .find(|finding| finding.severity == Severity::Error)
@@ -357,6 +359,45 @@ pub(crate) fn validate_runtime_mock(mock: &MockConfig, source: &str) -> Result<(
         Some(finding) => Err(finding.message),
         None => Ok(()),
     }
+}
+
+/// Fault configs a server cannot enact: a `probability` outside `0.0..=1.0`
+/// (including the NaN that slips past a naive range check), or a `status`
+/// fault without a substitutable status. Both are errors — a fault that can
+/// never fire is a mock lying on every request. An unknown `type` is
+/// rejected earlier, at parse time, because `FaultKind` is an enum: the file
+/// fails to load and shows up as a `load_error`.
+fn check_faults(mock: &MockConfig, file: &str, findings: &mut Vec<Finding>) {
+    if let Some(fault) = &mock.fault {
+        report_fault(fault, file, "the mock-level `fault`", findings);
+    }
+    for (index, step) in mock.sequence.iter().flatten().enumerate() {
+        if let Some(fault) = &step.fault {
+            report_fault(
+                fault,
+                file,
+                &format!("sequence step {}", index + 1),
+                findings,
+            );
+        }
+    }
+}
+
+fn report_fault(
+    fault: &crate::types::FaultConfig,
+    file: &str,
+    context: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(problem) = fault.validate() else {
+        return;
+    };
+    findings.push(Finding {
+        file: file.to_string(),
+        severity: Severity::Error,
+        kind: "invalid_fault",
+        message: format!("{} {}", context, problem),
+    });
 }
 
 /// A `path` no request can ever name: requests arrive as `/…`, keys are
@@ -1172,10 +1213,10 @@ mod tests {
         let dir = mocks_dir(&[(
             "checkout.json",
             br#"{"method":"POST","path":"/checkout","status":1000,"response":{},
-                 "sequence":[
+                  "sequence":[
                     {"status":700,"response":{"a":1}},
                     {"status":200,"response":{"b":2}}
-                 ]}"#,
+                  ]}"#,
         )]);
 
         let found = findings(&dir, None);
@@ -1199,6 +1240,114 @@ mod tests {
             second.message.contains("status 1000"),
             "the mock's own status is checked too: {}",
             second.message
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Fault configs (#151)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn an_out_of_range_fault_probability_is_an_error_where_it_is_declared() {
+        let dir = mocks_dir(&[(
+            "flaky.json",
+            br#"{"method":"GET","path":"/flaky","status":200,"response":{"ok":true},
+                  "fault":{"type":"connection_reset","probability":1.5},
+                  "sequence":[
+                    {"status":200,"response":{"a":1},"fault":{"type":"stall","probability":-0.1}},
+                    {"status":200,"response":{"b":2}}
+                  ]}"#,
+        )]);
+
+        let found = findings(&dir, None);
+        assert_eq!(found.len(), 2, "{:?}", found);
+        assert!(found.iter().all(|finding| finding.kind == "invalid_fault"));
+        assert!(found
+            .iter()
+            .all(|finding| finding.severity == Severity::Error));
+        assert!(found
+            .iter()
+            .all(|finding| finding.message.contains("probability")));
+        assert!(
+            found
+                .iter()
+                .any(|finding| finding.message.contains("the mock-level `fault`")),
+            "the mock-level fault is named: {:?}",
+            found
+        );
+        assert!(
+            found
+                .iter()
+                .any(|finding| finding.message.contains("sequence step 1")),
+            "the step fault is named with its step: {:?}",
+            found
+        );
+    }
+
+    #[test]
+    fn a_status_fault_without_a_substitutable_status_is_an_error() {
+        let dir = mocks_dir(&[(
+            "sub.json",
+            br#"{"method":"GET","path":"/sub","status":200,"response":{"ok":true},
+                  "fault":{"type":"status","probability":0.25}}"#,
+        )]);
+
+        let finding = one(&dir);
+        assert_eq!(finding.kind, "invalid_fault");
+        assert!(
+            finding.message.contains("requires a `status` field"),
+            "{}",
+            finding.message
+        );
+
+        let dir = mocks_dir(&[(
+            "sub.json",
+            br#"{"method":"GET","path":"/sub","status":200,"response":{"ok":true},
+                  "fault":{"type":"status","status":700}}"#,
+        )]);
+        let finding = one(&dir);
+        assert!(
+            finding.message.contains("100-599"),
+            "an out-of-range substitute is the same error: {}",
+            finding.message
+        );
+    }
+
+    #[test]
+    fn a_well_formed_fault_set_is_clean() {
+        let dir = mocks_dir(&[(
+            "faulty.json",
+            br#"{"method":"GET","path":"/faulty","status":200,"response":{"ok":true},
+                  "fault":{"type":"status","status":503,"probability":0.25,
+                           "response":{"error":"unavailable"},"seed":42},
+                  "sequence":[
+                    {"status":200,"response":{"a":1},"fault":{"type":"stall","duration_ms":300}},
+                    {"status":200,"response":{"b":2},"fault":null}
+                  ]}"#,
+        )]);
+
+        assert!(
+            findings(&dir, None).is_empty(),
+            "every fault type, seed and per-step null is legal: valid faults must not be flagged"
+        );
+    }
+
+    #[test]
+    fn an_unknown_fault_type_refuses_to_load() {
+        let dir = mocks_dir(&[(
+            "typo.json",
+            br#"{"method":"GET","path":"/typo","status":200,"response":{"ok":true},
+                  "fault":{"type":"conection_reset"}}"#,
+        )]);
+
+        let finding = one(&dir);
+        // The enum is the grammar: a misspelled type fails at parse time, so
+        // the mock refuses to load rather than silently serving clean 200s.
+        assert_eq!(finding.kind, "load_error");
+        assert!(
+            finding.message.contains("unknown variant"),
+            "{}",
+            finding.message
         );
     }
 

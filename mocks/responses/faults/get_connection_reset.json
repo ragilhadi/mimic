@@ -1,0 +1,11 @@
+{
+  "method": "GET",
+  "path": "/reset-on-call",
+  "status": 200,
+  "response": { "ok": true },
+  "fault": {
+    "type": "connection_reset",
+    "probability": 0.5,
+    "seed": 7
+  }
+}

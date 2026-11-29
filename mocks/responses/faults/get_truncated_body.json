@@ -1,0 +1,10 @@
+{
+  "method": "GET",
+  "path": "/truncated-body",
+  "status": 200,
+  "response": { "id": 1, "name": "a long field the client will not receive in full" },
+  "fault": {
+    "type": "truncated_body",
+    "probability": 1.0
+  }
+}

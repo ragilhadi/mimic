@@ -1,0 +1,10 @@
+{
+  "method": "GET",
+  "path": "/stall-then-die",
+  "status": 200,
+  "response": { "ok": true },
+  "fault": {
+    "type": "stall",
+    "duration_ms": 2000
+  }
+}
