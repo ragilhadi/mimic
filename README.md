@@ -73,42 +73,6 @@ Stop the server with `docker stop mimic`.
 | [Responses](mocks/responses/) | [Serve a CSV file](mocks/responses/files/get_report_export.json), [render a response template](mocks/responses/templates/post_users_templated.json), [test retries with a response sequence](mocks/responses/timing/post_sequence_retry.json) |
 | [Faults](mocks/responses/faults/) | [Fail 25% of calls with a 503](mocks/responses/faults/get_flaky_upstream.json), [reset the connection](mocks/responses/faults/get_connection_reset.json), [truncate the response body](mocks/responses/faults/get_truncated_body.json) |
 
-## Injecting faults
-
-A mock can misbehave the way real APIs do. Add a `fault` to a mock — or to one
-step of a sequence — and Mimic serves the fault instead of the response:
-
-```sh
-cat > mocks/flaky.json <<'JSON'
-{
-  "method": "GET",
-  "path": "/flaky-upstream",
-  "status": 200,
-  "response": {"data": "usually fine"},
-  "fault": {
-    "type": "status",
-    "status": 503,
-    "probability": 0.25,
-    "response": {"error": "unavailable"}
-  }
-}
-JSON
-```
-
-| `type` | What the client sees | Useful for |
-| --- | --- | --- |
-| `connection_reset` | Connection closes with no response, not even headers | Retry-on-reset logic and error classification |
-| `empty_response` | Valid HTTP headers, body of zero bytes | Empty-body handling in clients that expect a document |
-| `malformed_body` | Normal headers, `Content-Type: application/json`, body that is not valid JSON | Parser error paths |
-| `truncated_body` | The real `Content-Length`, then a prefix and a cut-off connection | Partial-read and incomplete-transfer detection |
-| `stall` | The request is accepted and nothing is answered (until the client gives up, or `duration_ms` if set) | Client timeouts and hanging-request handling |
-| `status` | A different status (and optionally `response` body) than the mock declares | Circuit breakers, backoff, "fails N% of the time" |
-
-Every type honours an optional `probability` (0.0–1.0, default 1.0) and `seed` for
-reproducible runs. Validate any mock directory with `mimic validate`, which flags
-probabilities outside 0–1, a `status` fault without a substitute code, and a
-misspelled type. See [all fault examples](mocks/responses/faults/).
-
 ## Resource usage
 
 A single `docker stats --no-stream mimic` sample with the quick-start mock loaded and the server idle.
