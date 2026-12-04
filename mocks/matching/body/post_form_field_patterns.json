@@ -1,0 +1,28 @@
+{
+  "method": "POST",
+  "path": "/form/patterns",
+  "status": 200,
+  "headers": {
+    "required": {
+      "content-type": "application/x-www-form-urlencoded"
+    }
+  },
+  "body": {
+    "type": "form",
+    "fields": {
+      "username": "alice",
+      "csrf": {"any": null},
+      "email": {"regex": "@example\\.com$"},
+      "role": {"contains": "admin"},
+      "tags": {"list": ["a", "b"]}
+    },
+    "strict": false
+  },
+  "response": {
+    "success": true,
+    "message": "Form matched with field patterns",
+    "matched_by": "regex/any/contains/list on form fields",
+    "first_role": "{{body.role}}",
+    "first_tag": "{{body.tags}}"
+  }
+}

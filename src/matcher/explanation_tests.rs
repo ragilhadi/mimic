@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{FormBodyMatcher, TextBodyMatcher};
+use crate::types::{FormBodyMatcher, QueryParamPattern, QueryParamValue, TextBodyMatcher};
 
 /// A bare mock with no matchers, which every request matches.
 fn plain_mock(method: &str, path: &str) -> MockConfig {
@@ -350,8 +350,10 @@ fn explain_no_match_reports_a_text_body_substring() {
 #[test]
 fn explain_no_match_reports_a_form_field() {
     let mut mock = plain_mock("POST", "/form");
-    let mut fields = HashMap::new();
-    fields.insert("plan".to_string(), "pro".to_string());
+    let fields = HashMap::from([(
+        "plan".to_string(),
+        QueryParamValue::Exact("pro".to_string()),
+    )]);
     mock.body = Some(BodyMatcher::Form(FormBodyMatcher {
         fields,
         strict: false,
@@ -363,7 +365,34 @@ fn explain_no_match_reports_a_form_field() {
 
     let explanation = explain_no_match(&context, &store(vec![mock]), None).unwrap();
     assert!(
-        explanation.contains("form body field `plan` has a different value"),
+        explanation.contains("form body field `plan` does not match `pro`"),
+        "{}",
+        explanation
+    );
+}
+
+#[test]
+fn explain_no_match_names_a_failed_form_pattern() {
+    // #145: a form field matcher that isn't a plain string names the pattern
+    // that failed, the way a query-param mismatch does.
+    let mut mock = plain_mock("POST", "/form");
+    let fields = HashMap::from([(
+        "email".to_string(),
+        QueryParamValue::Pattern(QueryParamPattern::Regex("@example\\.com$".to_string())),
+    )]);
+    mock.body = Some(BodyMatcher::Form(FormBodyMatcher {
+        fields,
+        strict: false,
+    }));
+
+    let mut context = ctx("POST", "/form");
+    context.body = Some(Bytes::from("email=alice@other.org"));
+    context.content_type = Some("application/x-www-form-urlencoded".to_string());
+
+    let explanation = explain_no_match(&context, &store(vec![mock]), None).unwrap();
+    assert!(
+        explanation
+            .contains("form body field `email` does not match a match for `@example\\.com$`"),
         "{}",
         explanation
     );

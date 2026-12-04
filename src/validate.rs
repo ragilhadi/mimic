@@ -479,6 +479,27 @@ fn check_regexes(mock: &MockConfig, file: &str, findings: &mut Vec<Finding>) {
         }
     }
 
+    // Form fields share the query-param value type (#145), so a form regex
+    // fails just as silently at request time when it never compiles
+    if let Some(BodyMatcher::Form(form)) = &mock.body {
+        for (name, value) in &form.fields {
+            if let QueryParamValue::Pattern(QueryParamPattern::Regex(regex)) = value {
+                if compiled_regex(regex).is_none() {
+                    findings.push(Finding {
+                        file: file.to_string(),
+                        severity: Severity::Warning,
+                        kind: "invalid_regex",
+                        message: format!(
+                            "form field `{}` regex `{}` failed to compile; this matcher \
+                             can never match",
+                            name, regex
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     if let Some(BodyMatcher::Text(text)) = &mock.body {
         if let Some(regex) = &text.regex {
             if compiled_regex(regex).is_none() {
@@ -1615,6 +1636,25 @@ mod tests {
         assert!(rules.contains("query param `q`"), "{}", rules);
         assert!(rules.contains("header `x-v`"), "{}", rules);
         assert!(rules.contains("text body matcher"), "{}", rules);
+    }
+
+    #[test]
+    fn an_uncompilable_form_field_regex_warns() {
+        // #145: form fields share the query-param value type, so the
+        // validator flags an uncompilable form regex the same way.
+        let dir = mocks_dir(&[(
+            "login.json",
+            br#"{"method":"POST","path":"/login","status":200,"response":{},
+                 "body":{"type":"form","fields":{"email":{"regex":"[a-z"}}}}"#,
+        )]);
+
+        let found = findings(&dir, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].severity, Severity::Warning);
+        assert_eq!(found[0].kind, "invalid_regex");
+        assert!(found[0]
+            .message
+            .contains("form field `email` regex `[a-z` failed to compile"));
     }
 
     #[test]

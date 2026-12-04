@@ -97,7 +97,7 @@ fn test_parse_body_form_decodes_plus_as_a_space() {
         let ParsedBody::Form(form) = parsed else {
             panic!("expected a form body for '{}'", body);
         };
-        assert_eq!(form.get("password"), Some(&"secret pass".to_string()));
+        assert_eq!(form.first.get("password"), Some(&"secret pass".to_string()));
     }
 }
 
@@ -105,8 +105,14 @@ fn test_parse_body_form_decodes_plus_as_a_space() {
 fn test_form_body_matcher_accepts_either_encoding_of_a_space() {
     let matcher = BodyMatcher::Form(FormBodyMatcher {
         fields: HashMap::from([
-            ("username".to_string(), "alice".to_string()),
-            ("password".to_string(), "secret pass".to_string()),
+            (
+                "username".to_string(),
+                QueryParamValue::Exact("alice".to_string()),
+            ),
+            (
+                "password".to_string(),
+                QueryParamValue::Exact("secret pass".to_string()),
+            ),
         ]),
         strict: false,
     });
@@ -137,8 +143,25 @@ fn test_form_body_keeps_an_escaped_literal_plus() {
     let ParsedBody::Form(form) = parsed else {
         panic!("expected a form body");
     };
-    assert_eq!(form.get("token"), Some(&"a+b".to_string()));
-    assert_eq!(form.get("note"), Some(&"one two".to_string()));
+    assert_eq!(form.first.get("token"), Some(&"a+b".to_string()));
+    assert_eq!(form.first.get("note"), Some(&"one two".to_string()));
+}
+
+/// A `FormFields` with one value per name, for tests that don't care about
+/// repetition — `first` and `all` agree, as they must for a key sent once.
+fn form_fields(first: &[(&str, &str)]) -> FormFields {
+    let first_map: HashMap<String, String> = first
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let all = first_map
+        .iter()
+        .map(|(name, value)| (name.clone(), vec![value.clone()]))
+        .collect();
+    FormFields {
+        first: first_map,
+        all,
+    }
 }
 
 #[test]
@@ -365,7 +388,13 @@ fn test_a_repeated_form_field_keeps_its_first_value() {
     let ParsedBody::Form(form) = parsed else {
         panic!("expected a form body");
     };
-    assert_eq!(form.get("opt"), Some(&"a".to_string()));
+    // The first-value view the ordinary matchers and `{{body.opt}}` read…
+    assert_eq!(form.first.get("opt"), Some(&"a".to_string()));
+    // …and every occurrence, for `contains`/`list` assertions (#145).
+    assert_eq!(
+        form.all.get("opt"),
+        Some(&vec!["a".to_string(), "b".to_string()])
+    );
 }
 
 // Header Tests
@@ -525,29 +554,240 @@ fn test_match_text_regex() {
 #[test]
 fn test_match_form_body() {
     let matcher = FormBodyMatcher {
-        fields: HashMap::from([("username".to_string(), "admin".to_string())]),
+        fields: HashMap::from([(
+            "username".to_string(),
+            QueryParamValue::Exact("admin".to_string()),
+        )]),
         strict: false,
     };
 
-    let actual = HashMap::from([
-        ("username".to_string(), "admin".to_string()),
-        ("extra".to_string(), "value".to_string()),
-    ]);
+    let actual = form_fields(&[("username", "admin"), ("extra", "value")]);
     assert!(match_form_body(&actual, &matcher));
 }
 
 #[test]
 fn test_match_form_body_strict() {
     let matcher = FormBodyMatcher {
-        fields: HashMap::from([("username".to_string(), "admin".to_string())]),
+        fields: HashMap::from([(
+            "username".to_string(),
+            QueryParamValue::Exact("admin".to_string()),
+        )]),
         strict: true,
     };
 
-    let actual = HashMap::from([
-        ("username".to_string(), "admin".to_string()),
-        ("extra".to_string(), "value".to_string()),
-    ]);
+    let actual = form_fields(&[("username", "admin"), ("extra", "value")]);
     assert!(!match_form_body(&actual, &matcher));
+}
+
+// ------------------------------------------------------------------
+// Form field value patterns (#145): a field accepts the query-param
+// vocabulary — regex, any, contains, list — and a repeated field is
+// seen whole instead of collapsed to its first value.
+// ------------------------------------------------------------------
+
+#[test]
+fn test_form_field_exact_ignores_repetition() {
+    // A mock written before repeated fields were kept keeps matching the
+    // first value only.
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "role".to_string(),
+            QueryParamValue::Exact("admin".to_string()),
+        )]),
+        strict: false,
+    });
+
+    let parsed = parse_body(
+        &Bytes::from("role=admin&role=editor"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert_eq!(body_reject_reason(&parsed, &matcher), None);
+
+    let parsed = parse_body(
+        &Bytes::from("role=editor"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert!(body_reject_reason(&parsed, &matcher).is_some());
+}
+
+#[test]
+fn test_form_field_accepts_any() {
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "csrf".to_string(),
+            QueryParamValue::Pattern(QueryParamPattern::Any),
+        )]),
+        strict: false,
+    });
+
+    let parsed = parse_body(
+        &Bytes::from("csrf=cf1a4f&user=me"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert_eq!(body_reject_reason(&parsed, &matcher), None);
+
+    // `any` still requires presence
+    let parsed = parse_body(
+        &Bytes::from("user=me"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert!(matches!(
+        body_reject_reason(&parsed, &matcher),
+        Some(RejectReason::FormFieldMissing { .. })
+    ));
+}
+
+#[test]
+fn test_form_field_regex() {
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "email".to_string(),
+            QueryParamValue::Pattern(QueryParamPattern::Regex("@example\\.com$".to_string())),
+        )]),
+        strict: false,
+    });
+
+    let parsed = parse_body(
+        &Bytes::from("email=alice@example.com&user=me"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert_eq!(body_reject_reason(&parsed, &matcher), None);
+
+    let parsed = parse_body(
+        &Bytes::from("email=alice@other.org"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert!(matches!(
+        body_reject_reason(&parsed, &matcher),
+        Some(RejectReason::FormFieldMismatch { expected, .. })
+            if expected == "a match for `@example\\.com$`"
+    ));
+}
+
+#[test]
+fn test_form_field_contains_matches_any_occurrence() {
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "role".to_string(),
+            QueryParamValue::Pattern(QueryParamPattern::Contains("admin".to_string())),
+        )]),
+        strict: false,
+    });
+
+    let parsed = parse_body(
+        &Bytes::from("role=editor&role=admin"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert_eq!(
+        body_reject_reason(&parsed, &matcher),
+        None,
+        "an occurrence beyond the first satisfies `contains`"
+    );
+
+    let parsed = parse_body(
+        &Bytes::from("role=editor&role=viewer"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert!(matches!(
+        body_reject_reason(&parsed, &matcher),
+        Some(RejectReason::FormFieldMismatch { .. })
+    ));
+}
+
+#[test]
+fn test_form_field_list_requires_the_exact_ordered_values() {
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "tags".to_string(),
+            QueryParamValue::Pattern(QueryParamPattern::List(vec![
+                "a".to_string(),
+                "b".to_string(),
+            ])),
+        )]),
+        strict: false,
+    });
+
+    let ok = ["tags=a&tags=b", "tags=a&tags=b&other=1"];
+    for body in ok {
+        let parsed = parse_body(
+            &Bytes::from(body),
+            Some("application/x-www-form-urlencoded"),
+        );
+        assert_eq!(
+            body_reject_reason(&parsed, &matcher),
+            None,
+            "'{}' should carry exactly the values in order",
+            body
+        );
+    }
+
+    let bad = [
+        "tags=b&tags=a",
+        "tags=a",
+        "tags=a&tags=c",
+        "tags=a&tags=b&tags=c",
+    ];
+    for body in bad {
+        let parsed = parse_body(
+            &Bytes::from(body),
+            Some("application/x-www-form-urlencoded"),
+        );
+        assert!(
+            matches!(
+                body_reject_reason(&parsed, &matcher),
+                Some(RejectReason::FormFieldMismatch { .. })
+            ),
+            "'{}' should fail the list assertion",
+            body
+        );
+    }
+}
+
+#[test]
+fn test_strict_counts_a_repeated_form_field_once() {
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "role".to_string(),
+            QueryParamValue::Pattern(QueryParamPattern::Any),
+        )]),
+        strict: true,
+    });
+
+    let parsed = parse_body(
+        &Bytes::from("role=editor&role=admin"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert_eq!(
+        body_reject_reason(&parsed, &matcher),
+        None,
+        "one name, however many values, must not trip strict mode"
+    );
+
+    let parsed = parse_body(
+        &Bytes::from("role=admin&undeclared=1"),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert!(matches!(
+        body_reject_reason(&parsed, &matcher),
+        Some(RejectReason::FormFieldExtra { field })
+            if field == "undeclared"
+    ));
+}
+
+#[test]
+fn test_form_matcher_also_sees_repeats_in_a_text_body() {
+    // A form matcher against a non-form Content-Type falls back to parsing
+    // the text as form data; repeated fields have to survive that path too.
+    let matcher = BodyMatcher::Form(FormBodyMatcher {
+        fields: HashMap::from([(
+            "role".to_string(),
+            QueryParamValue::Pattern(QueryParamPattern::Contains("admin".to_string())),
+        )]),
+        strict: false,
+    });
+
+    let parsed = ParsedBody::Text("role=editor&role=admin".to_string());
+    assert_eq!(body_reject_reason(&parsed, &matcher), None);
 }
 
 #[test]
@@ -568,8 +808,8 @@ fn test_parse_body_form() {
     let parsed = parse_body(&bytes, Some("application/x-www-form-urlencoded"));
 
     if let ParsedBody::Form(form) = parsed {
-        assert_eq!(form.get("username"), Some(&"admin".to_string()));
-        assert_eq!(form.get("password"), Some(&"secret".to_string()));
+        assert_eq!(form.first.get("username"), Some(&"admin".to_string()));
+        assert_eq!(form.first.get("password"), Some(&"secret".to_string()));
     } else {
         panic!("Expected Form body");
     }
