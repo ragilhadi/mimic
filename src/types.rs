@@ -174,13 +174,21 @@ pub struct TextBodyMatcher {
 }
 
 /// Form data matcher
+///
+/// Field values share the query-parameter vocabulary ([`QueryParamValue`], #145):
+/// a plain string is an exact match — what every mock written before this
+/// accepted, and still means — while `{"regex": …}`, `"any"`, `{"contains": …}`
+/// and `{"list": […]}` match the same ways a query parameter of the same
+/// shape does, against every value a repeated field carried.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct FormBodyMatcher {
-    /// Form fields that must match
+    /// Form fields that must match. A plain string means "equal"; the
+    /// pattern forms are the query parameter ones — see [`QueryParamValue`].
     #[serde(default)]
-    pub fields: HashMap<String, String>,
+    pub fields: HashMap<String, QueryParamValue>,
 
-    /// If true, reject extra fields
+    /// If true, reject extra fields. A repeated field is one name, counted
+    /// once — the way `strict` treats a repeated query parameter.
     #[serde(default)]
     pub strict: bool,
 }

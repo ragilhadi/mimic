@@ -303,7 +303,9 @@ fn resolve_body(body: Option<&ParsedBody>, key: &str) -> Option<String> {
             }
             value_to_template_string(current)
         }
-        ParsedBody::Form(fields) => fields.get(key).cloned(),
+        // A repeated form field renders its *first* value (#145), the same
+        // first-occurrence rule `{{query.key}}` follows for a repeated key.
+        ParsedBody::Form(fields) => fields.first.get(key).cloned(),
         _ => None,
     }
 }
@@ -481,12 +483,30 @@ mod tests {
     fn test_body_form_field_interpolation() {
         let mut fields = HashMap::new();
         fields.insert("username".to_string(), "bob".to_string());
-        let body = ParsedBody::Form(fields);
+        let body = ParsedBody::Form(crate::matcher::FormFields {
+            first: fields,
+            ..Default::default()
+        });
         let empty = HashMap::new();
         let c = ctx(&empty, &empty, &empty, Some(&body));
 
         let value = json!({"username": "{{body.username}}"});
         assert_eq!(render_response(&value, &c), json!({"username": "bob"}));
+    }
+
+    #[test]
+    fn test_a_repeated_form_field_templates_its_first_value() {
+        // #145: `Contains`/`List` see every value a repeated field carried,
+        // but `{{body.tag}}` still renders the first one, like `{{query.tag}}`.
+        let body = ParsedBody::Form(crate::matcher::FormFields {
+            first: HashMap::from([("tag".to_string(), "a".to_string())]),
+            all: HashMap::from([("tag".to_string(), vec!["a".to_string(), "b".to_string()])]),
+        });
+        let empty = HashMap::new();
+        let c = ctx(&empty, &empty, &empty, Some(&body));
+
+        let value = json!({"tag": "{{body.tag}}"});
+        assert_eq!(render_response(&value, &c), json!({"tag": "a"}));
     }
 
     #[test]

@@ -1097,8 +1097,14 @@ async fn test_form_body_with_a_plus_encoded_space_matches_and_templates() {
             headers: None,
             body: Some(BodyMatcher::Form(crate::types::FormBodyMatcher {
                 fields: HashMap::from([
-                    ("username".to_string(), "alice".to_string()),
-                    ("password".to_string(), "secret pass".to_string()),
+                    (
+                        "username".to_string(),
+                        crate::types::QueryParamValue::Exact("alice".to_string()),
+                    ),
+                    (
+                        "password".to_string(),
+                        crate::types::QueryParamValue::Exact("secret pass".to_string()),
+                    ),
                 ]),
                 strict: false,
             })),

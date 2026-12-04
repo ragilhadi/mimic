@@ -120,8 +120,11 @@ pub enum RejectReason {
     FormFieldMissing {
         field: String,
     },
+    /// The field's value failed a matcher — `expected` is the expectation, in
+    /// the same rendering a query-param mismatch reports
     FormFieldMismatch {
         field: String,
+        expected: String,
     },
     FormFieldExtra {
         field: String,
@@ -229,8 +232,8 @@ impl fmt::Display for RejectReason {
             RejectReason::FormFieldMissing { field } => {
                 write!(f, "form body is missing the field `{}`", field)
             }
-            RejectReason::FormFieldMismatch { field } => {
-                write!(f, "form body field `{}` has a different value", field)
+            RejectReason::FormFieldMismatch { field, expected } => {
+                write!(f, "form body field `{}` does not match {}", field, expected)
             }
             RejectReason::FormFieldExtra { field } => write!(
                 f,
@@ -261,6 +264,10 @@ fn describe_field_path(field_path: &str) -> String {
 }
 
 /// Render a query param expectation the way a human would read it.
+///
+/// Form-field expectations (#145) share the [`QueryParamValue`] type and so
+/// this rendering — a form-field mismatch reads exactly like a query-param
+/// one, for the same expectation.
 fn describe_query_value(expected: &QueryParamValue) -> String {
     match expected {
         QueryParamValue::Exact(value) => format!("`{}`", truncate_for_display(value)),
@@ -582,6 +589,9 @@ pub fn query_params_reject_reason_all(
 /// only consulted by `Contains` and `List`; `Exact`/`Regex`/`Any` test
 /// `actual` (the first value) exactly as they always have, so a key sent once
 /// matches identically whether or not `all_values` is available.
+///
+/// Form fields (#145) reuse this type and this matcher, so a form field of
+/// the same shape behaves identically to a query parameter of the same shape.
 fn match_query_param_value(
     actual: &str,
     all_values: Option<&Vec<String>>,
@@ -824,12 +834,31 @@ fn match_header_value(actual: &str, expected: &HeaderValue) -> bool {
 // Body Parsing and Matching
 // ============================================================================
 
+/// A parsed `application/x-www-form-urlencoded` body, in the two views
+/// matching and templating need (#145): the first value each field carried,
+/// and every value each field carried.
+///
+/// The split mirrors [`RequestContext`]'s `query_params`/`query_params_all`
+/// pair: `Exact`/`Regex`/`Any` matchers and `{{body.field}}` see the first
+/// occurrence, exactly as they did before repeated fields were kept, while
+/// `Contains`/`List` judge every occurrence of a repeated field.
+#[derive(Debug, Clone, Default)]
+pub struct FormFields {
+    /// Each field's *first* value — what the ordinary matchers test and what
+    /// `{{body.field}}` renders.
+    pub first: HashMap<String, String>,
+    /// Every value each field carried, in the order the client sent them —
+    /// what [`crate::types::QueryParamPattern::Contains`]/`List` match
+    /// against. Repeated fields keep every occurrence, as #145 requires.
+    pub all: HashMap<String, Vec<String>>,
+}
+
 /// Parsed body content
 #[derive(Debug, Clone)]
 pub enum ParsedBody {
     Json(serde_json::Value),
     Text(String),
-    Form(HashMap<String, String>),
+    Form(FormFields),
     #[allow(dead_code)]
     Binary(Vec<u8>),
     Empty,
@@ -874,7 +903,7 @@ pub fn parse_body(bytes: &Bytes, content_type: Option<&str>) -> ParsedBody {
 
         Some(ct) if media_type(ct) == "application/x-www-form-urlencoded" => {
             let text = String::from_utf8_lossy(bytes);
-            let form = parse_form_data(&text);
+            let form = parse_form_fields(&text);
             ParsedBody::Form(form)
         }
 
@@ -892,19 +921,27 @@ pub fn parse_body(bytes: &Bytes, content_type: Option<&str>) -> ParsedBody {
     }
 }
 
-/// Parse form data (application/x-www-form-urlencoded)
+/// Parse a form body into every value each field carried, in the order the
+/// client sent them.
+/// Example: "role=admin&role=editor" -> {"role": ["admin", "editor"]}
 ///
 /// Keys and values are decoded the same way query parameters are — see
 /// [`decode_component`] — so `password=secret+pass` and
 /// `password=secret%20pass` both produce `secret pass`, and a mock's
 /// `"password": "secret pass"` matches either.
 ///
-/// A field sent more than once (`opt=a&opt=b`) keeps its *first* value, the
-/// same treatment [`parse_query_string`] gives a repeated query key (#108) —
-/// consistent rather than silently keeping whichever happened to be inserted
-/// last.
-fn parse_form_data(text: &str) -> HashMap<String, String> {
-    let mut fields = HashMap::new();
+/// A field sent more than once keeps every occurrence; its [`parse_form_data`]
+/// view — one entry per name, the *first* value — is what the ordinary
+/// matchers, `strict`, and `{{body.field}}` read (#108 gave query strings the
+/// same treatment; #145 extends it to the form matcher).
+///
+/// A pair without an `=`
+/// (`remember&opt=a`) is dropped entirely, as it always was, rather than
+/// parsed as a key with an empty value: the form rule predates and differs
+/// from [`parse_query_string_multi`], and changing it would make every
+/// existing mock's meaning shift.
+fn parse_form_data_multi(text: &str) -> HashMap<String, Vec<String>> {
+    let mut fields: HashMap<String, Vec<String>> = HashMap::new();
 
     for pair in text.split('&') {
         if pair.is_empty() {
@@ -914,11 +951,37 @@ fn parse_form_data(text: &str) -> HashMap<String, String> {
         if let Some((key, value)) = pair.split_once('=') {
             fields
                 .entry(decode_component(key))
-                .or_insert_with(|| decode_component(value));
+                .or_default()
+                .push(decode_component(value));
         }
     }
 
     fields
+}
+
+/// Each form field's first value — the one-entry-per-name view, derived from
+/// [`parse_form_data_multi`] exactly as [`parse_query_string`] derives from
+/// [`parse_query_string_multi`].
+fn parse_form_data(text: &str) -> HashMap<String, String> {
+    parse_form_data_multi(text)
+        .into_iter()
+        .map(|(key, mut values)| {
+            let first = if values.is_empty() {
+                String::new()
+            } else {
+                values.remove(0)
+            };
+            (key, first)
+        })
+        .collect()
+}
+
+/// Parse a form body into both views the matcher works with — see
+/// [`FormFields`] for why there are two.
+fn parse_form_fields(text: &str) -> FormFields {
+    let all = parse_form_data_multi(text);
+    let first = parse_form_data(text);
+    FormFields { first, all }
 }
 
 /// Check if request body matches the mock's requirements
@@ -982,7 +1045,7 @@ pub fn body_reject_reason(parsed_body: &ParsedBody, matcher: &BodyMatcher) -> Op
                 form_body_reject_reason(actual, form_matcher)
             } else if let ParsedBody::Text(text) = parsed_body {
                 // Try to parse as form data
-                let form = parse_form_data(text);
+                let form = parse_form_fields(text);
                 form_body_reject_reason(&form, form_matcher)
             } else {
                 debug!("Expected form body");
@@ -1332,25 +1395,34 @@ fn text_body_reject_reason(actual: &str, matcher: &TextBodyMatcher) -> Option<Re
 
 /// Match form body
 #[allow(dead_code)] // boolean view of the matcher above; exercised by the test suite
-fn match_form_body(actual: &HashMap<String, String>, matcher: &FormBodyMatcher) -> bool {
+fn match_form_body(actual: &FormFields, matcher: &FormBodyMatcher) -> bool {
     form_body_reject_reason(actual, matcher).is_none()
 }
 
 /// Why a form body matcher rejects `actual`, or `None` if it accepts it.
-fn form_body_reject_reason(
-    actual: &HashMap<String, String>,
-    matcher: &FormBodyMatcher,
-) -> Option<RejectReason> {
+///
+/// Field values carry the same [`QueryParamValue`] vocabulary query parameters
+/// do (#145), and each one is judged by [`match_query_param_value`] — the
+/// shared implementation — against the two views [`FormFields`] holds:
+/// `Exact`/`Regex`/`Any` read the field's first value, `Contains`/`List` its
+/// every value, exactly like the query matcher treats a repeated key. The
+/// `strict` extra-field check walks `actual.first` — one entry per name — so
+/// a repeated field is counted once there, too.
+fn form_body_reject_reason(actual: &FormFields, matcher: &FormBodyMatcher) -> Option<RejectReason> {
     // Check all required fields match, in name order for a stable report
     for (key, expected_value) in sorted_by_key(&matcher.fields) {
-        match actual.get(key) {
+        match actual.first.get(key) {
             Some(actual_value) => {
-                if actual_value != expected_value {
+                let all_values = actual.all.get(key);
+                if !match_query_param_value(actual_value, all_values, expected_value) {
                     debug!(
-                        "Form field '{}' mismatch: expected '{}', got '{}'",
+                        "Form field '{}' mismatch: expected {:?}, got '{}'",
                         key, expected_value, actual_value
                     );
-                    return Some(RejectReason::FormFieldMismatch { field: key.clone() });
+                    return Some(RejectReason::FormFieldMismatch {
+                        field: key.clone(),
+                        expected: describe_query_value(expected_value),
+                    });
                 }
             }
             None => {
@@ -1360,9 +1432,11 @@ fn form_body_reject_reason(
         }
     }
 
-    // If strict, check for extra fields
+    // If strict, check for extra fields. `actual.first` has one entry per
+    // field name regardless of how many times the client repeated it, so a
+    // repeated field is counted once here, not once per value.
     if matcher.strict {
-        for key in sorted_keys(actual) {
+        for key in sorted_keys(&actual.first) {
             if !matcher.fields.contains_key(key) {
                 debug!("Strict mode: extra form field '{}' found", key);
                 return Some(RejectReason::FormFieldExtra { field: key.clone() });
