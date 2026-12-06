@@ -710,8 +710,16 @@ fn build_body_matcher(body: Option<&Bytes>, content_type: Option<&str>) -> Optio
             contains: None,
             regex: None,
         })),
+        // The recorded matcher pins each field's first value exactly, the
+        // same shape an exact-only form matcher has always had (a repeated
+        // field recorded this way still matches the replayed request, since
+        // the first value repeats with it).
         ParsedBody::Form(fields) => Some(BodyMatcher::Form(FormBodyMatcher {
-            fields,
+            fields: fields
+                .first
+                .iter()
+                .map(|(field, value)| (field.clone(), QueryParamValue::Exact(value.clone())))
+                .collect(),
             strict: false,
         })),
         // No text representation to match on; still forwarded to the client,
